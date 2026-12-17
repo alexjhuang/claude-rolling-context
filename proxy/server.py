@@ -26,6 +26,7 @@ import http.client
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
+import bedrock
 import endpoints
 import switch
 from compressor import RollingCompressor
@@ -178,6 +179,13 @@ compressor = RollingCompressor(
     target_tokens=TARGET_TOKENS,
     summarizer_model=SUMMARIZER_MODEL,
 )
+
+
+def _connect(method: str, path: str, body: bytes, headers: dict, to_bedrock: bool):
+    """(connection, upstream path, headers) for one forwarded request."""
+    if to_bedrock:
+        return bedrock.prepare(method, path, body, headers)
+    return _upstream_conn(), _join_path(UPSTREAM_PATH, path), headers
 
 
 def _upstream_conn():
@@ -619,6 +627,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def parse_request(self):
+        # A request relayed from HTTPS_PROXY arrives in absolute form
+        # ("http://127.0.0.1:5588/model/..."); route on the path alone.
+        ok = super().parse_request()
+        if ok and self.path.startswith("http://"):
+            self.path = "/" + self.path.split("/", 3)[3] if self.path.count("/") >= 3 else "/"
+        return ok
+
     def _read_body(self) -> bytes:
         length = int(self.headers.get("content-length", 0))
         return self.rfile.read(length) if length > 0 else b""
@@ -626,16 +642,37 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _get_headers_dict(self) -> dict:
         return {key: value for key, value in self.headers.items()}
 
+    def _bedrock_refused(self) -> bool:
+        """Answer and return True if this Bedrock request must not be signed."""
+        refused = bedrock.refusal(self.command, self.headers, LISTEN_PORT)
+        if not refused:
+            return False
+        status, reason = refused
+        log.warning(f"[BEDROCK] Refused {self.command} {self.path}: {reason}")
+        body = json.dumps({"message": reason}).encode()
+        self.close_connection = True  # the request body was never read
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
     def _proxy_raw(self, method: str):
         """Raw proxy — forward request and stream response back."""
+        to_bedrock = bedrock.is_route(method, self.path)
+        if to_bedrock and self._bedrock_refused():
+            return
         body = self._read_body()
         headers = _forward_headers(self._get_headers_dict(), body if body else None)
 
-        log.info(f"[RAW] {method} {self.path} -> {UPSTREAM_URL} (body={len(body)} bytes)")
+        log.info(f"[RAW] {method} {self.path} -> "
+                 f"{'Bedrock' if to_bedrock else UPSTREAM_URL} (body={len(body)} bytes)")
 
         try:
-            conn = _upstream_conn()
-            upstream_full_path = _join_path(UPSTREAM_PATH, self.path)
+            conn, upstream_full_path, headers = _connect(
+                method, self.path, body, headers, to_bedrock)
             conn.request(method, upstream_full_path, body=body if body else None, headers=headers)
             resp = conn.getresponse()
 
@@ -698,6 +735,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         log.info(f"[REQ] POST {self.path}")
         if self.path.startswith("/v1/messages"):
             self._handle_messages()
+        elif bedrock.invoke_model(self.path):
+            if not self._bedrock_refused():
+                self._handle_messages(bedrock_model=bedrock.invoke_model(self.path))
         else:
             self._proxy_raw("POST")
 
@@ -796,6 +836,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "active_requests": _inflight,
             "draining": _draining,
             "cache_integrity": dict(_cache_stats),
+            "bedrock_enabled": bedrock.enabled(LISTEN_PORT),
         }
         body = json.dumps(data).encode()
         self.send_response(200)
@@ -804,7 +845,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _handle_messages(self):
+    def _handle_messages(self, bedrock_model: str = None):
         raw_body = self._read_body()
         req_headers = self._get_headers_dict()
         auth_headers = get_passthrough_headers(req_headers)
@@ -826,6 +867,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         messages = payload.get("messages", [])
         is_streaming = payload.get("stream", False)
         model = payload.get("model", "unknown")
+        if bedrock_model:
+            # Bedrock puts the model and the choice to stream in the path.
+            model = bedrock_model
+            is_streaming = self.path.split("?", 1)[0].endswith("/invoke-with-response-stream")
 
         # Hash all messages for content-based matching
         msg_hashes = _hash_messages(messages)
@@ -997,11 +1042,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode()
         headers = _forward_headers(req_headers, body, strip_encoding=True)
 
-        log.info(f"[MSG] Forwarding to {UPSTREAM_URL}{self.path} ({len(body):,} bytes)")
+        log.info(f"[MSG] Forwarding to {'Bedrock ' if bedrock_model else UPSTREAM_URL}"
+                 f"{self.path} ({len(body):,} bytes)")
 
         try:
-            conn = _upstream_conn()
-            upstream_full_path = _join_path(UPSTREAM_PATH, self.path)
+            conn, upstream_full_path, headers = _connect(
+                "POST", self.path, body, headers, bool(bedrock_model))
             conn.request("POST", upstream_full_path, body=body, headers=headers)
             resp = conn.getresponse()
 
@@ -1044,7 +1090,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # Extract input tokens from SSE stream
             if is_streaming and buffer:
                 try:
-                    text = buffer.decode("utf-8", errors="replace")
+                    # Bedrock frames the same events as AWS event-stream binary.
+                    text = (bedrock.eventstream_to_sse(buffer) if bedrock_model
+                            else buffer.decode("utf-8", errors="replace"))
                     for line in text.split("\n"):
                         if not line.startswith("data: "):
                             continue
@@ -1219,7 +1267,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     t = threading.Thread(
                         target=_do_background_compression,
                         args=(entry, current_messages, auth_headers),
-                        kwargs={"real_token_count": total_input, "payload": payload},
+                        # A Bedrock body has no model field; the compressor
+                        # needs one to clone the request.
+                        kwargs={"real_token_count": total_input,
+                                "payload": dict(payload, model=bedrock_model)
+                                if bedrock_model else payload},
                         daemon=True,
                     )
                     t.start()
@@ -1266,6 +1318,8 @@ def main():
     log.info(f"  Compacting via: {SUMMARIZER_BASE_URL}"
              f"{' (third-party — flattened fallback armed)' if NATIVE_FALLBACK else ''}")
     log.info(f"  Matching: content-based (no sessions/fingerprints)")
+    log.info(f"  Bedrock: {'on' if bedrock.enabled(LISTEN_PORT) else 'off'} "
+             f"(region {bedrock.region()}, signing via {bedrock.signer()})")
 
     server = ThreadedHTTPServer(("127.0.0.1", LISTEN_PORT), ProxyHandler)
 
@@ -1291,7 +1345,8 @@ def main():
         ):
             _extra = [_uh]
 
-        mitm_frontend.start_in_thread(MITM_PORT, CA_DIR, _on_terminated, log=log.info, extra_hosts=_extra)
+        mitm_frontend.start_in_thread(MITM_PORT, CA_DIR, _on_terminated, log=log.info,
+                                      extra_hosts=_extra, relay_port=LISTEN_PORT)
         log.info(f"  MITM front-end: 127.0.0.1:{MITM_PORT} (HTTPS_PROXY entrypoint)"
                  + (f", also intercepting {_extra[0]}" if _extra else ""))
     except Exception as e:

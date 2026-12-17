@@ -181,6 +181,20 @@ def _read_connect_line(sock: socket.socket):
     return host, int(port or "443")
 
 
+def _is_plain_http_for(sock: socket.socket, port: int) -> bool:
+    """Peek (without consuming): is this a plain-HTTP proxy request for port?
+
+    Claude Code sends even http:// requests through HTTPS_PROXY, in absolute
+    form ("POST http://127.0.0.1:5588/model/... HTTP/1.1"), so Bedrock traffic
+    aimed at the core port via ANTHROPIC_BEDROCK_BASE_URL lands here.
+    """
+    # Assumes the first ~40 bytes of the request line arrive in one segment;
+    # a client that trickles them in falls through to the CONNECT path.
+    parts = sock.recv(256, socket.MSG_PEEK).split(b" ", 2)
+    return len(parts) > 1 and parts[1].startswith(
+        tuple(f"http://{h}:{port}/".encode() for h in ("127.0.0.1", "localhost")))
+
+
 def _blind_tunnel(client: socket.socket, host: str, port: int) -> None:
     try:
         upstream = socket.create_connection((host, port), timeout=30)
@@ -212,12 +226,14 @@ def _blind_tunnel(client: socket.socket, host: str, port: int) -> None:
 
 
 def serve(mitm_port: int, ca_dir: str, on_terminated, log=None, host="127.0.0.1",
-          extra_hosts=()):
+          extra_hosts=(), relay_port=None):
     """Start the CONNECT front-end. Blocks; run in a thread.
 
     on_terminated(tls_sock, client_addr, sni_host) is called with a decrypted,
     server-side TLS socket for each intercepted connection. It owns the socket.
     extra_hosts adds non-default hostnames to intercept (e.g. a custom gateway).
+    relay_port: plain-HTTP proxy requests for 127.0.0.1:<relay_port> are
+    passed through to it unchanged (the core port).
     """
     try:
         ca_cert_path, ctx, hosts = ensure_ca(ca_dir, extra_hosts)
@@ -247,6 +263,9 @@ def serve(mitm_port: int, ca_dir: str, on_terminated, log=None, host="127.0.0.1"
     def handle(client, addr):
         peer = f"{addr[0]}:{addr[1]}" if isinstance(addr, tuple) and len(addr) >= 2 else str(addr)
         try:
+            if relay_port and _is_plain_http_for(client, relay_port):
+                _blind_tunnel(client, "127.0.0.1", relay_port)
+                return
             thost, tport = _read_connect_line(client)
             if thost is None:
                 # tport carries the reason string. Never close silently — a
@@ -305,9 +324,10 @@ def close_listener():
 
 
 def start_in_thread(mitm_port: int, ca_dir: str, on_terminated, log=None,
-                    extra_hosts=()) -> threading.Thread:
+                    extra_hosts=(), relay_port=None) -> threading.Thread:
     t = threading.Thread(target=serve,
-                         args=(mitm_port, ca_dir, on_terminated, log, "127.0.0.1", extra_hosts),
+                         args=(mitm_port, ca_dir, on_terminated, log, "127.0.0.1", extra_hosts,
+                               relay_port),
                          daemon=True)
     t.start()
     return t

@@ -32,6 +32,7 @@ import logging
 import http.client
 from urllib.parse import urlparse
 
+import bedrock
 import endpoints
 
 log = logging.getLogger("rolling-context.compressor")
@@ -475,7 +476,9 @@ class RollingCompressor:
             "stream": True,
             "messages": convo + [{"role": "user", "content": NATIVE_COMPACT_PROMPT}],
         }
-        for key in ("system", "tools", "metadata"):
+        # anthropic_version / anthropic_beta exist only on Bedrock bodies,
+        # where the betas ride in the body instead of a header.
+        for key in ("system", "tools", "metadata", "anthropic_version", "anthropic_beta"):
             if payload.get(key) is not None:
                 body[key] = payload[key]
         if body.get("tools"):
@@ -497,45 +500,54 @@ class RollingCompressor:
         # Only on first-party: a custom endpoint would not know the fallback
         # model, and the caller's flattened retry covers that path anyway.
         log.warning(f"Native compaction returned no text ({_describe(diag)})")
-        if not endpoints.is_anthropic(SUMMARIZER_BASE_URL) or model == FALLBACK_MODEL:
+        fallback = FALLBACK_MODEL
+        if bedrock.is_bedrock_body(body):
+            # A first-party model name means nothing to Bedrock: retry only on
+            # a Bedrock model id the user named.
+            fallback = os.environ.get("ROLLING_CONTEXT_FALLBACK_MODEL") or ""
+        elif not endpoints.is_anthropic(SUMMARIZER_BASE_URL):
+            fallback = ""
+        if not fallback or model == fallback:
             raise RuntimeError(f"Summarization returned empty text ({_describe(diag)})")
 
         retry = dict(body)
-        retry["model"] = FALLBACK_MODEL
+        retry["model"] = fallback
         retry["max_tokens"] = max_tokens
         retry.pop("thinking", None)  # omitted = the model's default; never "disabled" (400 on fable)
-        log.info(f"Native compaction retry on {FALLBACK_MODEL} (no prompt-cache reuse)")
+        log.info(f"Native compaction retry on {fallback} (no prompt-cache reuse)")
         summary, diag2 = self._native_request(retry, auth_headers)
         if summary:
             return summary
         raise RuntimeError(
             f"Summarization returned empty text on {model} ({_describe(diag)}) "
-            f"and on {FALLBACK_MODEL} ({_describe(diag2)})")
+            f"and on {fallback} ({_describe(diag2)})")
 
     def _native_request(self, body: dict, auth_headers: dict):
         """POST one native compaction request; return (text, diagnostics)."""
         req_body = json.dumps(body).encode()
-        headers = _clean_headers(auth_headers)
-        headers["content-length"] = str(len(req_body))
-        headers["accept-encoding"] = "identity"
-
-        summarizer_path = _join_path(_SUMMARIZER_PATH, "/v1/messages")
+        to_bedrock = bedrock.is_bedrock_body(body)
         log.info(
-            f"Native compaction request -> {SUMMARIZER_BASE_URL} "
+            f"Native compaction request -> {'Bedrock' if to_bedrock else SUMMARIZER_BASE_URL} "
             f"model={body['model']} messages={len(body['messages'])} ({len(req_body):,} bytes)"
         )
-
-        conn = _summarizer_conn()
-        conn.request("POST", summarizer_path, body=req_body, headers=headers)
-        resp = conn.getresponse()
-        resp_body = resp.read()
-        conn.close()
+        if to_bedrock:
+            status, resp_body = bedrock.invoke(body)
+        else:
+            headers = _clean_headers(auth_headers)
+            headers["content-length"] = str(len(req_body))
+            headers["accept-encoding"] = "identity"
+            summarizer_path = _join_path(_SUMMARIZER_PATH, "/v1/messages")
+            conn = _summarizer_conn()
+            conn.request("POST", summarizer_path, body=req_body, headers=headers)
+            resp = conn.getresponse()
+            status, resp_body = resp.status, resp.read()
+            conn.close()
         if resp_body[:2] == b"\x1f\x8b":  # upstream gzipped despite identity
             resp_body = gzip.decompress(resp_body)
 
-        if resp.status != 200:
+        if status != 200:
             error = resp_body.decode("utf-8", errors="replace")
-            raise RuntimeError(f"Summarization API returned {resp.status}: {error[:500]}")
+            raise RuntimeError(f"Summarization API returned {status}: {error[:500]}")
 
         text, diag = _parse_message_stream(resp_body)
         usage = diag.get("usage") or {}
