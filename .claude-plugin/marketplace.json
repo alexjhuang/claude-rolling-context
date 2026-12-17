@@ -1,0 +1,20 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "rolling-context-bedrock",
+  "description": "rolling-context with Amazon Bedrock support (fork of NodeNestor/claude-rolling-context)",
+  "owner": {
+    "name": "Alex Huang"
+  },
+  "plugins": [
+    {
+      "name": "rolling-context",
+      "description": "Rolling context compression for Claude Code, on the Anthropic API or Amazon Bedrock.",
+      "source": "./",
+      "category": "productivity",
+      "author": {
+        "name": "NodeNestor"
+      },
+      "homepage": "https://github.com/alexjhuang/claude-rolling-context"
+    }
+  ]
+}

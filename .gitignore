@@ -10,3 +10,11 @@ test/
 # Written into the working directory by unsloth on import. Nothing to do with
 # this project; a stray training session with the wrong cwd left it here once.
 unsloth_compiled_cache/
+
+# Local proxy state, logs and e2e captures never belong in the repo.
+*.log
+*.jsonl
+*.pid
+proxy-ca/
+.claude-rolling-context/
+e2e/

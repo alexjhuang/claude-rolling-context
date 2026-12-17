@@ -1,9 +1,9 @@
 {
   "name": "rolling-context",
-  "version": "1.13.4",
-  "description": "Rolling context compression - old messages get summarized, recent messages stay verbatim. Never hit the context wall. Toggle it off per session with /rolling-context:off (or --global) when a session wants the full history - subagents follow the session that spawned them, and nothing already compressed is thrown away.",
+  "version": "1.13.5-bedrock.1",
+  "description": "Rolling context compression - old messages get summarized, recent messages stay verbatim. Never hit the context wall. Toggle it off per session with /rolling-context:off (or --global) when a session wants the full history - subagents follow the session that spawned them, and nothing already compressed is thrown away. This fork adds Amazon Bedrock: point ANTHROPIC_BEDROCK_BASE_URL at the proxy and it compresses, SigV4-signs and forwards Bedrock requests.",
   "author": {
     "name": "NodeNestor"
   },
-  "homepage": "https://github.com/NodeNestor/claude-rolling-context"
+  "homepage": "https://github.com/alexjhuang/claude-rolling-context"
 }

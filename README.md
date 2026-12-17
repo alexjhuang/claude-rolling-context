@@ -8,6 +8,11 @@ A transparent proxy that gives Claude Code **rolling context compression** — o
 
 **Zero config.** Uses your existing Claude Code auth. No API key needed. Just install and forget.
 
+> **This fork adds [Amazon Bedrock](#amazon-bedrock) support.** Everything else is
+> [NodeNestor/claude-rolling-context](https://github.com/NodeNestor/claude-rolling-context),
+> unchanged and with full credit to its author. The Bedrock work lives on the
+> `bedrock` branch.
+
 > Claude Code's built-in `/compact` replaces your **entire** conversation with a lossy summary. After a few compactions, you're summarizing a summary of a summary. This plugin only compresses old messages — recent context stays untouched.
 
 It's also a cost story: every token you carry in context gets re-billed on **every turn** (at cache-read rates), so an unmanaged session's input cost grows with the *square* of its length. Capping the prefix makes it linear — [the math](#the-economics-why-capping-the-prefix-matters) works in relative units and holds for every model, and it matters more the bigger the context window, not less.
@@ -196,6 +201,165 @@ threshold. Claude Code sizes the window from the model name and falls back to
 200K for names it doesn't know; for a non-`claude-*` model you can state the real
 window with `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which is cleaner than encoding it
 in the model name.
+
+## Amazon Bedrock
+
+With Claude Code on Bedrock (`CLAUDE_CODE_USE_BEDROCK=1`) the default
+`HTTPS_PROXY` route does nothing: the MITM front-end only intercepts
+`api.anthropic.com`, so Bedrock traffic is tunnelled past it untouched. And
+rewriting a Bedrock body in flight would break its SigV4 signature anyway.
+
+This fork attaches through Claude Code's Bedrock gateway settings instead:
+
+```
+Claude Code --(plain HTTP, unsigned)--> 127.0.0.1:5588 --(SigV4, HTTPS)--> bedrock-runtime.<region>.amazonaws.com
+```
+
+- `ANTHROPIC_BEDROCK_BASE_URL=http://127.0.0.1:5588` sends Claude Code's Bedrock
+  requests to the proxy, and `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` tells Claude Code
+  not to sign them. No TLS interception and no local CA are involved.
+- `POST /model/{model}/invoke` and `/invoke-with-response-stream` carry Anthropic
+  Messages JSON (`anthropic_version: "bedrock-2023-05-31"`, model in the path), so
+  they go through the same compressor and state machine as `/v1/messages`.
+- The proxy signs each request with SigV4, using your AWS credentials, and
+  forwards it to Bedrock. Count-tokens and the control-plane reads Claude Code
+  makes (`GET /inference-profiles`) are signed and passed through unmodified.
+- Responses stream back byte for byte. The proxy reads token usage out of
+  Bedrock's event-stream framing as it passes; that usage drives the
+  compression trigger.
+- Native compaction clones the session's request, betas included, and sends it
+  to Bedrock as a signed `InvokeModel` on the session's model. Because the prefix
+  is the one the session just sent, it is a prompt-cache read.
+
+### Setup
+
+1. **Install botocore** in the Python that runs the proxy. The start hook runs
+   `python3` from your `PATH`:
+
+   ```bash
+   python3 -m pip install botocore
+   ```
+
+   botocore is optional. Without it the proxy signs with a built-in SigV4
+   implementation, but it can only read `AWS_ACCESS_KEY_ID` /
+   `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` from its environment. Profiles,
+   SSO, assumed roles and instance roles need botocore.
+
+2. **Install this fork's plugin** from a local clone, in place of upstream's:
+
+   ```bash
+   git clone -b bedrock https://github.com/alexjhuang/claude-rolling-context.git ~/claude-rolling-context-bedrock
+   claude plugin uninstall rolling-context@nestor-plugins   # only if upstream is installed
+   claude plugin marketplace add ~/claude-rolling-context-bedrock
+   claude plugin install rolling-context@rolling-context-bedrock
+   ```
+
+3. **Point Claude Code at the proxy** in the `env` block of
+   `~/.claude/settings.json`, next to your usual Bedrock settings:
+
+   ```json
+   {
+     "env": {
+       "CLAUDE_CODE_USE_BEDROCK": "1",
+       "AWS_REGION": "us-east-1",
+       "AWS_PROFILE": "my-bedrock-profile",
+       "ANTHROPIC_BEDROCK_BASE_URL": "http://127.0.0.1:5588",
+       "CLAUDE_CODE_SKIP_BEDROCK_AUTH": "1"
+     }
+   }
+   ```
+
+   Use your own `ROLLING_CONTEXT_PORT` in the URL if you changed it.
+
+4. **Start a new Claude Code session.** If an older proxy is already running, the
+   start hook replaces it once it is idle; `/rolling-context:restart` does it
+   right away. The startup banner in `~/.claude/rolling-context-debug.log` and
+   `/health` (`"bedrock_enabled": true`) confirm it:
+
+   ```
+   Bedrock: on (region us-east-1, signing via botocore)
+   ```
+
+### Environment variables
+
+| Variable | Read by | Meaning |
+|----------|---------|---------|
+| `ANTHROPIC_BEDROCK_BASE_URL` | Claude Code, proxy | `http://127.0.0.1:<port>`. It is also the opt-in: the proxy signs nothing until this points at its own port (read from its environment, then `settings.json`, on every request) |
+| `CLAUDE_CODE_SKIP_BEDROCK_AUTH` | Claude Code | `1`: send Bedrock requests unsigned; the proxy signs them |
+| `AWS_REGION` / `AWS_DEFAULT_REGION` | proxy | Region of the Bedrock endpoint the proxy forwards to. Falls back to `settings.json`, then the profile's region, then `us-east-1` |
+| `AWS_PROFILE` and the rest of the AWS credential chain | proxy | Credentials the proxy signs with (see below) |
+| `AWS_ENDPOINT_URL_BEDROCK_RUNTIME` | proxy | Override the runtime endpoint, for example a VPC or FIPS endpoint |
+| `AWS_ENDPOINT_URL_BEDROCK` | proxy | Same for the control-plane endpoint (`/inference-profiles`) |
+| `ROLLING_CONTEXT_MODEL` | proxy | Summarizer model. Unset uses the session's model from the request path, which reads the prompt cache. Set a Bedrock model id or inference profile id/ARN to pin one, such as `us.anthropic.claude-haiku-4-5-20251001-v1:0` |
+| `ROLLING_CONTEXT_FALLBACK_MODEL` | proxy | On Bedrock, the one retry after a summary that came back empty only happens if this names a Bedrock model id. It is unset by default, so no retry |
+
+The proxy inherits its environment from the Claude Code session whose start
+hook launched it, which includes the `env` block of `settings.json`.
+
+### Credentials
+
+With botocore installed the proxy uses the standard AWS credential chain:
+environment variables, shared config and credentials files (`AWS_PROFILE`),
+IAM Identity Center (SSO), assume-role profiles, `credential_process`, and
+container and instance roles. Temporary credentials are refreshed before they
+expire, so a long-running proxy keeps working. Without botocore, only the three
+environment variables above are read, and they are fixed for the life of the
+process.
+
+The identity needs `bedrock:InvokeModel` and
+`bedrock:InvokeModelWithResponseStream` on the models you use. `bedrock:CountTokens`
+and `bedrock:ListInferenceProfiles` are optional. Without them those calls return
+403 to Claude Code, which carries on as it does when calling Bedrock directly.
+
+### Security
+
+The proxy can sign requests as you, so:
+
+- It binds `127.0.0.1` only. There is no option to listen elsewhere.
+- It signs nothing until `ANTHROPIC_BEDROCK_BASE_URL` points at it. Until then,
+  Bedrock-shaped requests get a 404 that explains the setting.
+- It refuses requests a web page could make. Any request whose `Host` is not
+  `127.0.0.1:<port>` or `localhost:<port>` is refused, which blocks DNS
+  rebinding. So is any request carrying an `Origin` or `Sec-Fetch-*` header
+  (browser CSRF), and any POST without `Content-Type: application/json`. Claude
+  Code sends none of those.
+- Signing covers only paths under `/model/` (POST) and the
+  `/inference-profiles` and `/foundation-models` reads (GET).
+- Credentials, signatures, the `Authorization` header and session tokens are
+  never logged, including at `ROLLING_CONTEXT_LOG_LEVEL=DEBUG`; botocore's own
+  debug logging, which prints signing material, is silenced.
+  `tests/test_bedrock.py` checks the logs for this.
+- Other local users can also reach `127.0.0.1`. On a shared machine, anyone who
+  can connect to the port can make Bedrock calls as you. Use a least-privilege
+  identity there, or don't run the proxy.
+
+### Proxies and `NO_PROXY`
+
+Claude Code sends even `http://` requests through `HTTPS_PROXY`, as plain proxy
+requests (`POST http://127.0.0.1:5588/model/...`). This plugin wires
+`HTTPS_PROXY` to its own MITM front-end, and that front-end passes such requests
+through to the proxy port, so nothing else is needed. If `HTTPS_PROXY` points
+anywhere else (another proxy or a corporate proxy), also set
+`NO_PROXY=127.0.0.1,localhost`. Otherwise Claude Code's Bedrock requests never
+reach the proxy.
+
+### Limits
+
+- **One region per proxy.** Every model goes to `AWS_REGION`, including the small
+  fast model when `ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION` names another region.
+- **SigV4 only.** Bedrock API keys (`AWS_BEARER_TOKEN_BEDROCK`) are not used for
+  the proxy's upstream calls.
+- **Summaries are non-streaming.** The proxy's own summary call is one
+  `InvokeModel`, not a stream.
+- **Anthropic models only.** Only InvokeModel bodies in the Anthropic Messages
+  shape are compressed. Everything else under `/model/` is passed through.
+- **Estimated savings.** `total_tokens_saved` in `/health` is the upstream
+  estimate. Compare `Input tokens from message_start` lines in the log for
+  measured numbers. On a short session, the system prompt and tools are most of
+  the context, and they are never compressed.
+- **Tested** end to end with Claude Code 2.1.345 on Linux, signing through
+  botocore. The stdlib signer is checked against botocore and an AWS published
+  test vector, and it has been accepted by Bedrock.
 
 ## Architecture
 
